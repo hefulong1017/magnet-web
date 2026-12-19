@@ -546,10 +546,26 @@
     const title = $('#parseTitle'); // 保持 name 引用
     void name; void title;
   }
-  function finishParseSuccess(taskId) {
+  function pickPlayableIndex(detail) {
+    const files = (detail && detail.files) || [];
+    const playable = files.filter(f => f && f.playable);
+    if (!playable.length) return null;
+    const bySize = (list) => list.reduce((a, b) => ((b.size || 0) > (a.size || 0) ? b : a));
+    const videos = playable.filter(f => f.kind === 'video');
+    if (videos.length) return bySize(videos).index;
+    const audios = playable.filter(f => f.kind === 'audio');
+    if (audios.length) return bySize(audios).index;
+    return playable[0].index;
+  }
+  async function finishParseSuccess(taskId) {
     cleanupParseTracking();
     closeModal(true);
-    toast('元数据获取成功，已解析出文件列表', 'success');
+    toast('元数据获取成功，正在准备直接播放…', 'success');
+    try {
+      const detail = await window.MWApi.get(`/api/torrents/${taskId}?file_offset=0&file_limit=100`);
+      const idx = pickPlayableIndex(detail);
+      if (idx !== null && idx !== undefined) { navigate(`/play/${taskId}/${idx}`); return; }
+    } catch (_) {}
     navigate(`/task/${taskId}`);
   }
   async function retryParseTask() {
@@ -663,9 +679,7 @@
     if (data.task) setLocalTask(data.task);
     renderDock();
     if (data.task && data.task.has_metadata) {
-      toast('磁力解析成功', 'success');
-      closeModal(true);
-      navigate(`/task/${data.id}`);
+      finishParseSuccess(data.id);
       return;
     }
     startParseTracking(data.id, data.task || {});
@@ -739,7 +753,7 @@
               placeholder="粘贴 magnet:?xt=urn:btih:…（40 位 hex / 32 位 base32 / btmh v2）&#10;或直接粘贴 40 位 info-hash，或一整段夹带磁力链接的文本"></textarea>
           </div>
           <div class="hero-buttons">
-            <button class="btn btn-primary btn-lg" id="parseBtn" type="button">${icon('play')}<span>解析并查看文件</span></button>
+            <button class="btn btn-primary btn-lg" id="parseBtn" type="button">${icon('play')}<span>解析并直接播放</span></button>
             <button class="btn btn-lg btn-clip" id="pasteParseBtn" type="button">${icon('clipboard')}<span>粘贴并解析</span></button>
             <button class="btn btn-lg btn-quiet" id="clearBtn" type="button" title="清空输入框">清空</button>
           </div>
@@ -833,6 +847,7 @@
     const primaryAct = paused ? 'resume' : 'pause';
     const primaryIcon = paused ? 'play' : 'pause';
     const isMetadataWait = !hasMeta && ['metadata', 'queued'].includes(d.state) && d.state !== 'error';
+    const playIdx = hasMeta && d.state !== 'error' ? pickPlayableIndex(d) : null;
     return `
       <div class="task-title-row">
         <div style="min-width:0;flex:1 1 320px">
@@ -847,7 +862,8 @@
           </div>
         </div>
         <div class="task-head-actions">
-          <button type="button" class="btn btn-primary" data-act="task-toggle" data-action="${primaryAct}">${icon(primaryIcon)}<span>${primaryLabel}</span></button>
+          ${playIdx !== null && playIdx !== undefined ? `<button type="button" class="btn btn-primary" data-act="play-main" title="不下载整部文件，直接边下边播">${icon('play')}<span>直接播放</span></button>` : ''}
+          <button type="button" class="btn${playIdx !== null && playIdx !== undefined ? '' : ' btn-primary'}" data-act="task-toggle" data-action="${primaryAct}">${icon(primaryIcon)}<span>${primaryLabel}</span></button>
           <button type="button" class="btn btn-danger" data-act="delete-task">${icon('trash')}<span>删除</span></button>
         </div>
       </div>
@@ -1128,6 +1144,10 @@
     } else if (act === 'play-file') {
       const idx = Number(btn.dataset.index);
       navigate(`/play/${V.taskId}/${idx}`);
+    } else if (act === 'play-main') {
+      const idx = pickPlayableIndex(V.detail);
+      if (idx !== null && idx !== undefined) navigate(`/play/${V.taskId}/${idx}`);
+      else toast('还没有可在线播放的文件', 'warn');
     } else if (act === 'file-pause' || act === 'file-resume') {
       const idx = Number(btn.dataset.index);
       const priority = act === 'file-pause' ? 0 : 4;
