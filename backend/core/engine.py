@@ -101,7 +101,7 @@ HTTP_META_CACHE_URLS = [
     "https://itorrents.net/torrent/{hash}.torrent",
     "https://itorrents.org/torrent/{hash}.torrent",
 ]
-HTTP_META_CACHE_TIMEOUT = 4.0
+HTTP_META_CACHE_TIMEOUT = 6.0
 SUBTITLE_CONVERTIBLE = {"srt", "ass", "ssa", "vtt"}
 POLL_INTERVAL = 0.5
 
