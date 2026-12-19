@@ -4,9 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import queue
+import re
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 import warnings
 from dataclasses import dataclass, field
@@ -91,6 +95,13 @@ def merge_trackers(*groups: Any, limit: int = 200) -> list[str]:
 
 
 ACTIVE_STATES = {"metadata", "ready", "downloading", "checking"}
+# 公共 .torrent 元数据缓存源：只按 info-hash 查询（不知 hash 就查不到），拿到后仍会本地校验 sha1(info)==info-hash。
+# 与 DHT/Tracker/P2P 同时进行，谁先拿到元数据用谁，热门种子可做到 1 秒内识别文件列表。
+HTTP_META_CACHE_URLS = [
+    "https://itorrents.net/torrent/{hash}.torrent",
+    "https://itorrents.org/torrent/{hash}.torrent",
+]
+HTTP_META_CACHE_TIMEOUT = 4.0
 SUBTITLE_CONVERTIBLE = {"srt", "ass", "ssa", "vtt"}
 POLL_INTERVAL = 0.5
 
@@ -169,10 +180,20 @@ class TorrentEngine:
             "enable_incoming_utp": True,
             "enable_outgoing_tcp": True,
             "enable_incoming_tcp": True,
-            "allow_multiple_connections_per_ip": False,
+            "allow_multiple_connections_per_ip": True,
             "download_rate_limit": rate_dl,
             "upload_rate_limit": rate_ul,
-            "connections_limit": 300,
+            # 获取元数据阶段需要尽快连上大量 peer：放大连接/握手并行度，缩短死节点超时
+            "connections_limit": 800,
+            "max_peerlist_size": 10000,
+            "connection_speed": 100,
+            "torrent_connect_boost": 100,
+            "peer_connect_timeout": 8,
+            "handshake_timeout": 6,
+            "announce_to_all_trackers": True,
+            "announce_to_all_tiers": True,
+            "active_dht_limit": 256,
+            "dht_restrict_search_ips": False,
             "active_downloads": -1,
             "active_seeds": -1,
             "active_limit": -1,
@@ -513,7 +534,140 @@ class TorrentEngine:
 
             self._publish_task_locked(task)
             self.logger.info("新增任务 %s：%s（%s）", task.id, task.name, task.kind)
-            return self._summary_locked(task)
+            summary = self._summary_locked(task)
+
+        # 磁力任务：P2P（DHT/Tracker）继续跑的同时，并行向公共 .torrent 缓存源按 info-hash 查询，谁先到用谁
+        if parsed.kind == "magnet" and getattr(parsed, "v1_hash", ""):
+            self._start_http_metadata_lookup(task_id, parsed.v1_hash)
+        return summary
+
+    # ------------------------------------------------------------------
+    # HTTP 元数据缓存加速（与 P2P 并行）
+    # ------------------------------------------------------------------
+    def _meta_cache_path(self, v1_hash: str) -> Path:
+        safe = re.sub(r"[^0-9a-f]", "", v1_hash.lower())
+        return self.settings.data_dir / "meta_cache" / f"{safe}.torrent"
+
+    def _start_http_metadata_lookup(self, task_id: str, v1_hash: str) -> None:
+        if not v1_hash:
+            return
+        try:
+            thread = threading.Thread(
+                target=self._http_metadata_lookup,
+                args=(task_id, v1_hash),
+                name=f"meta-http-{task_id[:6]}",
+                daemon=True,
+            )
+            thread.start()
+        except Exception as exc:
+            self.logger.debug("启动 HTTP 元数据查询线程失败（忽略）：%s", exc)
+
+    def _http_metadata_lookup(self, task_id: str, v1_hash: str) -> None:
+        v1_hash = v1_hash.lower()
+        cache_path = self._meta_cache_path(v1_hash)
+        try:
+            if cache_path.is_file():
+                cached = cache_path.read_bytes()
+                if cached and self._apply_external_metadata(task_id, v1_hash, cached):
+                    return
+        except Exception:
+            pass
+        results: "queue.Queue[bytes]" = queue.Queue()
+
+        def worker(url: str) -> None:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "MagnetWeb/1.0"})
+                with urllib.request.urlopen(req, timeout=HTTP_META_CACHE_TIMEOUT) as resp:
+                    if getattr(resp, "status", 200) == 200:
+                        data = resp.read(16 * 1024 * 1024)
+                        if data:
+                            results.put(data)
+            except Exception as exc:
+                self.logger.debug("HTTP 元数据源 %s 未命中：%s", url, exc)
+
+        for template in HTTP_META_CACHE_URLS:
+            url = template.format(hash=v1_hash.upper())
+            threading.Thread(target=worker, args=(url,), name="meta-http-get", daemon=True).start()
+
+        deadline = time.time() + HTTP_META_CACHE_TIMEOUT + 0.5
+        while time.time() < deadline and not self._stop_event.is_set():
+            try:
+                data = results.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._apply_external_metadata(task_id, v1_hash, data):
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write(cache_path, data)
+                except Exception as exc:
+                    self.logger.debug("写入本地元数据缓存失败（忽略）：%s", exc)
+                return
+
+    def _apply_external_metadata(self, task_id: str, v1_hash: str, data: bytes) -> bool:
+        """把 HTTP 缓存源拿到的 .torrent 注入到还在等元数据的磁力任务里。"""
+        if not self.available or self.session is None or lt is None:
+            return False
+        try:
+            parsed = parse_torrent_bytes(data, "metadata.torrent")
+        except Exception as exc:
+            self.logger.debug("HTTP 元数据不是合法种子（忽略）：%s", exc)
+            return False
+        if not parsed.v1_hash or parsed.v1_hash.lower() != v1_hash.lower():
+            self.logger.warning("HTTP 元数据校验失败：info-hash 不匹配，已丢弃")
+            return False
+        with self._lock:
+            task = self.store.get_optional(task_id)
+            rt = self._runtimes.get(task_id)
+            if task is None or rt is None or rt.metadata_seen:
+                return False
+            if task.desired != "running" or rt.queued or task.state != "metadata":
+                return False
+            try:
+                if not rt.handle.is_valid() or rt.handle.status().has_metadata:
+                    return False
+            except Exception:
+                return False
+            torrent_path = self.store.session_file(task_id, ".torrent")
+            try:
+                _atomic_write(torrent_path, data)
+                ti = lt.torrent_info(str(torrent_path))
+                if str(ti.info_hash()).lower() != v1_hash.lower():
+                    return False
+                atp = lt.add_torrent_params()
+                atp.ti = ti
+                atp.save_path = str(self.store.task_download_dir(task_id))
+                try:
+                    atp.trackers = merge_trackers(task.trackers, EXTRA_TRACKERS)
+                except Exception:
+                    pass
+                old_handle = rt.handle
+                try:
+                    self.session.remove_torrent(old_handle)
+                except Exception:
+                    pass
+                new_handle = self.session.add_torrent(atp)
+                rt.handle = new_handle
+                rt.metadata_seen = False
+                rt.metadata_started_at = None
+                rt.last_sig = None
+                rt.file_progress = []
+                self.logger.info("任务 %s 通过 HTTP 元数据缓存秒取成功：%s（%s 个文件）", task_id, parsed.name, len(parsed.files))
+                # 立即按正常流程落地文件列表并推送 metadata_ready，不等下一个 0.5 秒轮询
+                try:
+                    if new_handle.torrent_file() is not None:
+                        self._on_metadata_locked(task, rt)
+                        self._publish_task_locked(task)
+                except Exception as exc:
+                    self.logger.debug("HTTP 元数据落地延后到轮询处理：%s", exc)
+                return True
+            except Exception as exc:
+                self.logger.warning("注入 HTTP 元数据失败（回退 P2P 继续获取）：%s", exc)
+                try:
+                    if not rt.handle.is_valid():
+                        rt.handle = self._add_handle_locked(task)
+                except Exception:
+                    pass
+                return False
 
     def _cleanup_failed_add_locked(self, task_id: str) -> None:
         rt = self._runtimes.pop(task_id, None)
