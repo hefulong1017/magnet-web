@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: magnet-web
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    envVars:
+      - key: ACCESS_PASSWORD
+        sync: false
