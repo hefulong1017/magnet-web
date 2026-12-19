@@ -345,6 +345,7 @@ class TranscodeService:
             if start > 0.0005:
                 cmd += ["-ss", f"{start:.3f}"]
             cmd += [
+                "-probesize", "5000000", "-analyzeduration", "2000000",
                 "-i", str(input_path), "-t", f"{length + 0.08:.3f}",
                 "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn",
             ]
@@ -355,9 +356,9 @@ class TranscodeService:
                 cmd += ["-map", f"0:a:{audio_index}?"]
             if has_video:
                 cmd += [
-                    "-vf", "scale=w='trunc(min(1920,iw)/2)*2':h=-2:flags=bicubic,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    "-maxrate", "6000k", "-bufsize", "12000k",
+                    "-vf", "scale=w='trunc(min(1280,iw)/2)*2':h=-2:flags=bicubic,format=yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26",
+                    "-maxrate", "4500k", "-bufsize", "9000k", "-threads", "0",
                     "-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0",
                 ]
             else:

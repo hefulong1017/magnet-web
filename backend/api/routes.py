@@ -487,8 +487,18 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
 
     engine.prepare_playback(task_id, index, byte_offset=byte_offset)
     required = engine.prefix_bytes_required(task_id, index)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(1.0, wait_seconds)
+    size = int(file.get("size") or 0)
     try:
         await engine.wait_for_file_bytes(task_id, index, 0, max(1, required), timeout=wait_seconds)
+        # 索引区（MP4 moov / MKV Cues / AVI idx1）通常在文件尾部，必须先拿到才能探测与起播
+        tail = engine.tail_bytes_required(task_id, index)
+        if tail > 0 and size > required:
+            remaining = max(1.0, deadline - loop.time())
+            await engine.wait_for_file_bytes(
+                task_id, index, max(0, size - tail), tail, timeout=remaining
+            )
     except AppError as exc:
         if exc.code in {"FILE_NOT_DOWNLOADING", "BUFFER_TIMEOUT"}:
             return None, exc.message
@@ -502,7 +512,7 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
         probe = await asyncio.to_thread(transcode.probe, path)
     except MediaProbeError as exc:
         if not engine.is_file_complete(task_id, index):
-            return None, "正在等待文件索引/头部信息（部分 MP4/MKV 的索引在文件尾部，需要下载完成后才能起播）。"
+            return None, "正在等待文件索引与片头数据（部分 MP4/MKV 的索引在文件尾部，已优先下载，请稍候）。"
         logger.warning("probe failed task=%s index=%s err=%s", task_id, index, exc)
         raise AppError("PROBE_FAILED", "媒体探测失败：文件可能损坏、尚未下载完整，或不是有效的音视频文件。", 422) from exc
     mode = transcode.decide_mode(probe, ext)
@@ -617,7 +627,7 @@ async def transcode_segment(
     byte_offset = int(size * min(1.0, max(0.0, start / duration))) if duration > 0 else 0
     engine.prepare_playback(task_id, index, byte_offset=byte_offset)
 
-    required = engine.estimate_bytes_for_time(task_id, index, end, headroom_seconds=1.0)
+    required = engine.estimate_bytes_for_time(task_id, index, end, headroom_seconds=2.0)
     if seg_no == 0:
         required = max(required, engine.prefix_bytes_required(task_id, index))
     required = min(size, max(1, required))
@@ -634,6 +644,16 @@ async def transcode_segment(
                 425,
             ) from exc
         raise
+    # 转码/seek 依赖文件尾部索引（moov / Cues）；未拿到时尽力等待，超时也先尝试转码
+    tail = engine.tail_bytes_required(task_id, index)
+    if tail > 0 and size > required:
+        try:
+            await engine.wait_for_file_bytes(
+                task_id, index, max(0, size - tail), tail,
+                timeout=float(min(10, settings.stream_wait_sec)),
+            )
+        except AppError:
+            pass
 
     source_path = store.resolve_file_path(task_id, index)
     try:

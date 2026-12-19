@@ -102,6 +102,8 @@ HTTP_META_CACHE_URLS = [
     "https://itorrents.org/torrent/{hash}.torrent",
 ]
 HTTP_META_CACHE_TIMEOUT = 6.0
+# 起播前必须拿到的文件尾部字节数：多数 MP4（moov 在末尾）/ MKV（Cues）/ AVI（idx1）的索引都放在文件最后
+TAIL_INDEX_BYTES = 6 * MB
 SUBTITLE_CONVERTIBLE = {"srt", "ass", "ssa", "vtt"}
 POLL_INTERVAL = 0.5
 
@@ -1043,6 +1045,25 @@ class TorrentEngine:
                 )
             except Exception:
                 break
+        # 文件尾部同样置顶下载：MP4 的 moov、MKV 的 Cues、AVI 的索引通常在文件末尾，
+        # 没有它们 ffprobe / ffmpeg -ss 无法定位，会一直等到整部下载完才能起播。
+        try:
+            tail_bytes = int(min(size, TAIL_INDEX_BYTES))
+            if tail_bytes > 0 and base + size > 0:
+                tail_first = (base + max(0, size - tail_bytes)) // piece_len
+                tail_last = (base + size - 1) // piece_len
+                tail_deadline = 80 + (piece_count + 2) * 40
+                count_tail = min(256, tail_last - tail_first + 1)
+                for n in range(count_tail):
+                    piece = tail_first + n
+                    try:
+                        handle.set_piece_deadline(
+                            piece, tail_deadline + n * 40, lt.deadline_flags_t.alert_when_available
+                        )
+                    except Exception:
+                        break
+        except Exception:
+            pass
 
     def prepare_playback(self, task_id: str, index: int, byte_offset: int = 0) -> dict[str, Any]:
         """点播放/拖动时调用：自动继续任务、把文件提到最高优先级、顺序下载并给开头分片设 deadline。"""
@@ -1247,6 +1268,17 @@ class TorrentEngine:
             if size <= 0:
                 return 0
             return min(size, max(5 * MB, int(size * 0.03)), 10 * MB)
+
+    def tail_bytes_required(self, task_id: str, index: int) -> int:
+        """起播/转码前还需等待的文件尾部字节数（索引区，如 moov / Cues）。"""
+        with self._lock:
+            task = self.store.get_optional(task_id)
+            if task is None or index < 0 or index >= len(task.files):
+                return 0
+            size = int(task.files[index].get("size", 0))
+            if size <= 0:
+                return 0
+            return min(size, TAIL_INDEX_BYTES)
 
     def cache_probe(self, task_id: str, index: int, probe: dict[str, Any], mode: str, ext: str) -> dict[str, Any]:
         with self._lock:

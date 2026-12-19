@@ -196,7 +196,7 @@
       const canHls = !!p.transcode_available;
       const qualityOptions = [];
       qualityOptions.push(`<option value="direct" ${S.quality === 'direct' ? 'selected' : ''} ${canDirect ? '' : 'disabled'}>${canDirect ? '原画（直连）' : '原画（当前格式不支持）'}</option>`);
-      if (canHls) qualityOptions.push(`<option value="hls" ${S.quality === 'hls' ? 'selected' : ''}>转码 1080p（HLS）</option>`);
+      if (canHls) qualityOptions.push(`<option value="hls" ${S.quality === 'hls' ? 'selected' : ''}>即时转码（HLS）</option>`);
       const tracks = p.audio_tracks || [];
       const audioOptions = tracks.map(t => {
         const label = `音轨 ${t.index + 1}${t.language && t.language !== 'und' ? ' · ' + t.language : ''}${t.title ? ' · ' + t.title : ''} · ${(t.codec || '').toUpperCase()}`;
@@ -497,10 +497,12 @@
             maxBufferLength: 30,
             maxMaxBufferLength: 90,
             startPosition: wantedResume > 0.2 ? wantedResume : -1,
-            manifestLoadingMaxRetry: 1,
-            levelLoadingMaxRetry: 1,
-            fragLoadingMaxRetry: 1,
-            fragLoadingRetryDelay: 800,
+            manifestLoadingMaxRetry: 3,
+            manifestLoadingRetryDelay: 1500,
+            levelLoadingMaxRetry: 3,
+            levelLoadingRetryDelay: 1500,
+            fragLoadingMaxRetry: 3,
+            fragLoadingRetryDelay: 1200,
           });
           S.hls = hls;
           hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
@@ -585,10 +587,10 @@
         return;
       }
       if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
-        if (S.hlsRetries < 10) {
+        if (S.hlsRetries < 30) {
           S.hlsRetries += 1;
           clearTimer('hlsRetryTimer');
-          const delay = Math.min(1200 + S.hlsRetries * 300, 3200);
+          const delay = Math.min(1200 + S.hlsRetries * 300, 3500);
           S.hlsRetryTimer = setTimeout(() => {
             if (S.destroyed || S.quality !== 'hls') return;
             const resume = currentTime();
