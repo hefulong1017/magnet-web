@@ -577,6 +577,23 @@ async def transcode_playlist(
     elif audio != 0:
         raise AppError("AUDIO_TRACK_NOT_FOUND", "该文件没有音轨", 404)
     engine.prepare_playback(task_id, index, byte_offset=0)
+    # 文件已完整下载且视频是 H.264：整片直接封装成 HLS（不重编码视频），弱 CPU 上也能秒起播
+    if settings.transcode_enabled and engine.is_file_complete(task_id, index) and transcode.remux_allowed(probe):
+        store = _store(request)
+        try:
+            remux_path = await asyncio.to_thread(
+                transcode.ensure_remux_playlist, task_id, index,
+                store.resolve_file_path(task_id, index), probe, audio,
+            )
+        except AppError:
+            remux_path = None
+        if remux_path is not None:
+            text = transcode.build_remux_playlist_text(remux_path, audio_index=audio)
+            return Response(
+                content=text,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "X-Play-Mode": "hls", "X-Play-Mode-Detail": "remux"},
+            )
     text = transcode.build_playlist(task_id, index, probe, audio_index=audio, force=bool(force))
     return Response(
         content=text,
@@ -611,6 +628,15 @@ async def transcode_segment(
             raise AppError("AUDIO_TRACK_NOT_FOUND", "所选音轨不存在", 404)
     elif audio != 0:
         raise AppError("AUDIO_TRACK_NOT_FOUND", "该文件没有音轨", 404)
+
+    # 已生成快速封装（video copy）HLS 时直接返回对应分片
+    remux_seg = transcode.remux_segment_path(task_id, index, audio, seg_no)
+    if remux_seg is not None:
+        return FileResponse(
+            remux_seg,
+            media_type="video/mp2t",
+            headers={"Cache-Control": "public, max-age=3600", "X-Play-Mode": "hls"},
+        )
 
     duration = float(probe.get("duration") or 0)
     if duration <= 0:

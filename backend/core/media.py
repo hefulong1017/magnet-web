@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -293,6 +294,132 @@ class TranscodeService:
         lines.append("#EXT-X-ENDLIST")
         return "\n".join(lines) + "\n"
 
+    # ---------------- 快速封装（video copy）HLS ----------------
+    @staticmethod
+    def remux_allowed(probe: dict[str, Any]) -> bool:
+        """H.264 8bit 视频可直接封装成 HLS（不重新编码视频），在弱 CPU 上也能秒起播。"""
+        video = probe.get("video")
+        if not video:
+            return False
+        if (video.get("codec") or "").lower() != "h264":
+            return False
+        pix = (video.get("pix_fmt") or "").lower()
+        return pix in {"", "yuv420p", "yuvj420p", "nv12"}
+
+    def _remux_dir(self, task_id: str, file_index: int, audio_index: int) -> Path:
+        return self._cache_dir(task_id, file_index, audio_index) / "remux"
+
+    def remux_segment_path(self, task_id: str, file_index: int, audio_index: int, seg_no: int) -> Path | None:
+        path = self._remux_dir(task_id, file_index, audio_index) / f"seg_{int(seg_no):06d}.ts"
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            return None
+        return None
+
+    def ensure_remux_playlist(self, task_id: str, file_index: int, input_path: Path, probe: dict[str, Any],
+                              audio_index: int = 0) -> Path | None:
+        """整部文件 H.264 直接 copy 封装为 HLS（音频必要时仅音频转 AAC）。失败返回 None 回退到实时转码。"""
+        if not self.remux_allowed(probe):
+            return None
+        status = self.tool_status()
+        if not status["ffmpeg_available"] or not input_path.is_file():
+            return None
+        audio_tracks = probe.get("audio_tracks") or []
+        if not audio_tracks:
+            audio_index = 0
+        elif audio_index < 0 or audio_index >= len(audio_tracks):
+            return None
+        out_dir = self._remux_dir(task_id, file_index, audio_index)
+        playlist = out_dir / "index.m3u8"
+        if playlist.is_file() and playlist.stat().st_size > 0:
+            return playlist
+        cache_key = f"remux:{task_id}:{file_index}:{audio_index}"
+        with self._locks_guard:
+            lock = self._segment_locks.setdefault(cache_key, threading.Lock())
+        with lock:
+            if playlist.is_file() and playlist.stat().st_size > 0:
+                return playlist
+            if out_dir.exists():
+                shutil.rmtree(out_dir, ignore_errors=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            tmp_playlist = out_dir / "index.tmp.m3u8"
+            seg_seconds = float(self.settings.segment_seconds)
+            cmd: list[str] = [
+                status["ffmpeg_path"], "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                "-i", str(input_path),
+                "-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn",
+                "-c:v", "copy",
+            ]
+            if audio_tracks:
+                codec = (audio_tracks[audio_index].get("codec") or "").lower()
+                if codec == "aac":
+                    cmd += ["-c:a", "copy"]
+                else:
+                    cmd += ["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "160k"]
+                cmd += ["-map", f"0:a:{audio_index}?"]
+            else:
+                cmd += ["-an"]
+            cmd += [
+                "-f", "hls", "-hls_time", f"{max(2.0, seg_seconds):.3f}",
+                "-hls_playlist_type", "vod", "-hls_flags", "+independent_segments",
+                "-hls_segment_filename", str(out_dir / "seg_%06d.ts"),
+                str(tmp_playlist),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=600, creationflags=CREATE_NO_WINDOW,
+                )
+                if proc.returncode != 0 or not tmp_playlist.is_file():
+                    logger.warning("remux failed task=%s index=%s rc=%s err=%s", task_id, file_index,
+                                   proc.returncode, (proc.stderr or "")[-400:])
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    return None
+                os.replace(tmp_playlist, playlist)
+                return playlist
+            except Exception as exc:
+                logger.warning("remux error task=%s index=%s err=%s", task_id, file_index, exc)
+                shutil.rmtree(out_dir, ignore_errors=True)
+                return None
+
+    @staticmethod
+    def build_remux_playlist_text(playlist_path: Path, audio_index: int = 0) -> str:
+        """把 ffmpeg 生成的 m3u8 改写成本服务的分段路由。"""
+        entries: list[tuple[str, int]] = []
+        pending = ""
+        for raw in playlist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line.startswith("#EXTINF"):
+                pending = line
+            elif line and not line.startswith("#"):
+                m = re.search(r"seg_(\d+)\.ts", line)
+                if m and pending:
+                    entries.append((pending, int(m.group(1))))
+                    pending = ""
+        if not entries:
+            raise AppError("TRANSCODE_FAILED", "快速封装未生成有效分片列表。", 500)
+        max_dur = 6.0
+        for ext, _ in entries:
+            try:
+                max_dur = max(max_dur, float(ext.split(":", 1)[1].split(",", 1)[0]))
+            except Exception:
+                pass
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+            f"#EXT-X-TARGETDURATION:{int(math.ceil(max_dur))}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+        ]
+        for ext, n in entries:
+            lines.append(ext)
+            lines.append(f"segment/{n}.ts?audio={int(audio_index)}")
+        lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
+
     def ensure_segment(self, task_id: str, file_index: int, input_path: Path, probe: dict[str, Any],
                        seg_no: int, audio_index: int = 0, seg_seconds: float | None = None) -> Path:
         """按需转码第 seg_no 段并原子写入缓存；同一段并发请求会串行等待。"""
@@ -356,9 +483,9 @@ class TranscodeService:
                 cmd += ["-map", f"0:a:{audio_index}?"]
             if has_video:
                 cmd += [
-                    "-vf", "scale=w='trunc(min(1280,iw)/2)*2':h=-2:flags=bicubic,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26",
-                    "-maxrate", "4500k", "-bufsize", "9000k", "-threads", "0",
+                    "-vf", "scale=w='trunc(min(854,iw)/2)*2':h=-2:flags=bicubic,format=yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "28",
+                    "-maxrate", "2500k", "-bufsize", "5000k", "-threads", "0",
                     "-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0",
                 ]
             else:

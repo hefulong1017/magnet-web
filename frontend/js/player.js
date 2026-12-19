@@ -105,7 +105,7 @@
     function showBuffer(show, text) {
       const tag = $('#bufferingTag');
       if (!tag) return;
-      if (text) { const span = tag.querySelector('span'); if (span) span.textContent = text; }
+      if (text) { const span = tag.querySelector('.buffering-text'); if (span) span.textContent = text; }
       tag.hidden = !show;
     }
 
@@ -224,7 +224,7 @@
                   <span class="vbadge" id="badgeMode">${S.quality === 'hls' ? '转码 HLS' : '原画直连'}</span>
                   <span class="vbadge">${esc(resBadge)}</span>
                 </div>
-                <div class="buffering-tag" id="bufferingTag" hidden><span class="spinner"></span><span>缓冲中…</span></div>
+                <div class="buffering-tag" id="bufferingTag" hidden><span class="spinner"></span><span class="buffering-text">缓冲中…</span></div>
                 <button type="button" class="center-play" id="centerPlay" aria-label="播放" hidden>${icon('play', 'icon icon-xl')}</button>
                 <div class="video-overlay" id="videoOverlay" hidden></div>
               </div>
