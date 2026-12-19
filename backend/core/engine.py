@@ -31,7 +31,65 @@ DHT_BOOTSTRAP = [
     ("dht.transmissionbt.com", 6881),
     ("dht.libtorrent.org", 25401),
     ("router.bitcomet.com", 6881),
+    ("dht.aelitis.com", 6881),
 ]
+# 磁力链接只带 info-hash（不带 tracker）时，仅靠 DHT 找元数据/找 peer 很慢；自动补一批公共 tracker 并行 announce。
+# 列表来源 ngosang/trackerslist（trackers_best / trackers_all_https / trackers_best_ip），并按 UDP/HTTP/HTTPS 混合排序。
+EXTRA_TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://tracker.t-rb.org:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker.ixuexi.click:6969/announce",
+    "http://tracker.dler.com:6969/announce",
+    "http://tracker2.dler.org:80/announce",
+    "https://tracker.aburaya.live:443/announce",
+    "https://track3r.site:443/announce",
+    "https://t1.hloli.org:443/announce",
+    "https://tracker.pmman.tech:443/announce",
+    "https://tracker.nekomi.cn:443/announce",
+    "https://tracker.gcrenwp.top:443/announce",
+    "https://tracker.zhuqiy.com:443/announce",
+    "https://tracker.foreverpirates.co:443/announce",
+    "https://tr.nyacat.pw:443/announce",
+    "https://open.ftorrent.com:443/announce",
+    "https://edgev.duckdns.org:443/announce",
+    "udp://93.158.213.92:1337/announce",
+    "udp://109.201.134.183:80/announce",
+    "udp://209.141.59.16:6969/announce",
+    "udp://34.66.57.33:80/announce",
+    "udp://34.66.57.33:1337/announce",
+    "udp://85.17.12.232:6969/announce",
+    "udp://65.109.28.17:6969/announce",
+    "udp://95.217.80.20:6969/announce",
+    "http://211.75.210.221:6969/announce",
+]
+
+
+def merge_trackers(*groups: Any, limit: int = 200) -> list[str]:
+    """按顺序合并去重 tracker，最多保留 limit 个。"""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for group in groups:
+        for item in group or []:
+            url = str(item).strip()
+            if url and url not in seen:
+                seen.add(url)
+                merged.append(url)
+                if len(merged) >= limit:
+                    return merged
+    return merged
+
+
 ACTIVE_STATES = {"metadata", "ready", "downloading", "checking"}
 SUBTITLE_CONVERTIBLE = {"srt", "ass", "ssa", "vtt"}
 POLL_INTERVAL = 0.5
@@ -261,6 +319,15 @@ class TorrentEngine:
             num = int(atp.ti.num_files())
             if len(task.files) == num and num > 0:
                 atp.file_priorities = [max(0, min(7, int(f.get("priority", 0)))) for f in task.files]
+        # 无论磁力/种子/fastresume 恢复，统一补公共 tracker：加速获取元数据与发现 peer
+        try:
+            original_trackers = list(getattr(atp, "trackers", None) or [])
+            merged = merge_trackers(task.trackers, original_trackers, EXTRA_TRACKERS)
+            atp.trackers = merged
+            if merged != list(task.trackers):
+                task.trackers = merged
+        except Exception as exc:  # 兼容不同 libtorrent 版本，失败不影响加入任务
+            self.logger.debug("合并公共 tracker 失败（忽略）：%s", exc)
         return self.session.add_torrent(atp)
 
     # ------------------------------------------------------------------
