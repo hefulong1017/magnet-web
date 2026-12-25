@@ -530,10 +530,13 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
             return engine.cache_probe(task_id, index, probe, mode, ext), ""
         if remaining <= 0.3:
             offset, length, phase = seq_waits[-1]
-            diag = engine.piece_range_diag(task_id, index, offset, length)
+            logger.info(
+                "playback not ready task=%s index=%s %s",
+                task_id, index, engine.piece_range_diag(task_id, index, offset, length),
+            )
             return None, (
                 f"正在优先下载{phase}与文件索引，还没有下载到足够的数据。"
-                "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。" + (last_reason or f" [{diag}]")
+                "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。"
             )
         waited = False
         for offset, length, phase in seq_waits:
@@ -546,9 +549,7 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
             except AppError as exc:
                 if exc.code != "BUFFER_TIMEOUT":
                     raise
-                last_reason = (
-                    f"（{phase}仍缺数据：{engine.piece_range_diag(task_id, index, offset, length)}）"
-                )
+                last_reason = phase
         if not waited:
             engine.prepare_playback(task_id, index, byte_offset=byte_offset)
             await asyncio.sleep(0.2)
