@@ -502,12 +502,14 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
         for offset, length in wait_plan:
             # deadline 会在设置时被“消耗”一次：节点还没连上时第一轮很容易空转，
             # 因此每 4 秒重新 prepare_playback 一次，把紧急分片重新置顶。
+            phase = "头部" if offset == 0 else "文件尾部索引"
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0.2:
                     raise AppError(
                         "BUFFER_TIMEOUT",
-                        "还没有下载到足够的数据。请确认任务正在下载、磁盘空间充足，并且已经连接到节点。",
+                        f"正在优先下载{phase}，还没有下载到足够的数据。"
+                        "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。",
                         425,
                     )
                 try:
