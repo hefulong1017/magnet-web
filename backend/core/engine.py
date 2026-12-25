@@ -1028,50 +1028,67 @@ class TorrentEngine:
         if size <= 0 or piece_len <= 0:
             return
         base = int(ti.files().file_offset(index))
-        # 先判断尾部索引区（moov / Cues / idx1）是否已到手：缺失时先不开启顺序下载，
-        # 否则 libtorrent 会严格按顺序推进，尾部 deadline 分片的优先级被压制，
-        # 导致 mp4 迟迟拿不到 moov、只能等整部下载完才起播。
-        tail_first = tail_last = None
-        tail_missing = False
-        try:
-            tail_bytes = int(min(size, TAIL_INDEX_BYTES))
-            if tail_bytes > 0:
-                tail_first = (base + max(0, size - tail_bytes)) // piece_len
-                tail_last = (base + size - 1) // piece_len
-                tail_missing = any(not handle.have_piece(p) for p in range(tail_first, tail_last + 1))
-        except Exception:
-            tail_missing = False
-        try:
-            if tail_missing:
-                handle.unset_flags(lt.torrent_flags.sequential_download)
-            else:
-                handle.set_flags(lt.torrent_flags.sequential_download)
-        except Exception:
-            pass
         target_bytes = int(min(size, max(5 * MB, int(size * 0.03)), 10 * MB))
         start_byte = max(0, min(size - 1, int(byte_offset)))
         first_piece = (base + start_byte) // piece_len
         last_piece = (base + min(size, start_byte + target_bytes) - 1) // piece_len
         piece_count = min(256, last_piece - first_piece + 1)
+        # 尾部索引区（moov / Cues / idx1）通常在文件末尾，没有它 ffprobe / ffmpeg 无法定位，
+        # 会一直等到整部下载完才能起播。
+        tail_first = tail_last = None
+        try:
+            tail_bytes = int(min(size, TAIL_INDEX_BYTES))
+            if tail_bytes > 0:
+                tail_first = (base + max(0, size - tail_bytes)) // piece_len
+                tail_last = (base + size - 1) // piece_len
+        except Exception:
+            tail_first = tail_last = None
+
+        # 关键：仅靠 set_piece_deadline 在真实 swarm 里并不可靠，这里改用「分片优先级整形」——
+        # 先把该文件所有分片降到 1，再把开头与尾部优先区间提到 7，libtorrent 会严格先下 7。
+        try:
+            total_pieces = int(ti.num_pieces())
+            file_first = base // piece_len
+            file_last = (base + size - 1) // piece_len
+            if 0 < file_last - file_first + 1 <= 50000:
+                for p in range(file_first, file_last + 1):
+                    if handle.piece_priority(p) != 1:
+                        handle.piece_priority(p, 1)
+                for p in range(first_piece, first_piece + piece_count):
+                    handle.piece_priority(p, 7)
+                if tail_first is not None and tail_last is not None:
+                    for p in range(tail_first, min(tail_last, tail_first + 511) + 1):
+                        handle.piece_priority(p, 7)
+        except Exception:
+            pass
+
+        # 顺序下载：尾部索引已到手时开启，保证后续播放平滑；否则先关掉，避免尾部被排在最后。
+        try:
+            tail_done = True
+            if tail_first is not None and tail_last is not None:
+                tail_done = all(handle.have_piece(p) for p in range(tail_first, tail_last + 1))
+            if tail_done:
+                handle.set_flags(lt.torrent_flags.sequential_download)
+            else:
+                handle.unset_flags(lt.torrent_flags.sequential_download)
+        except Exception:
+            pass
         for n in range(piece_count):
             piece = first_piece + n
             try:
                 handle.set_piece_deadline(
-                    piece, 80 + n * 40, lt.deadline_flags_t.alert_when_available
+                    piece, 500 + n * 200, lt.deadline_flags_t.alert_when_available
                 )
             except Exception:
                 break
-        # 文件尾部同样置顶下载：MP4 的 moov、MKV 的 Cues、AVI 的索引通常在文件末尾，
-        # 没有它们 ffprobe / ffmpeg -ss 无法定位，会一直等到整部下载完才能起播。
         try:
             if tail_first is not None and tail_last is not None:
-                tail_deadline = 20 if tail_missing else 80 + (piece_count + 2) * 40
-                count_tail = min(256, tail_last - tail_first + 1)
+                count_tail = min(512, tail_last - tail_first + 1)
                 for n in range(count_tail):
                     piece = tail_first + n
                     try:
                         handle.set_piece_deadline(
-                            piece, tail_deadline + n * 20, lt.deadline_flags_t.alert_when_available
+                            piece, 200 + n * 100, lt.deadline_flags_t.alert_when_available
                         )
                     except Exception:
                         break
