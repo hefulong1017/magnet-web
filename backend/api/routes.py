@@ -509,7 +509,8 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
                     raise AppError(
                         "BUFFER_TIMEOUT",
                         f"正在优先下载{phase}，还没有下载到足够的数据。"
-                        "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。",
+                        "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。"
+                        f" [{engine.piece_range_diag(task_id, index, offset, length)}]",
                         425,
                     )
                 try:

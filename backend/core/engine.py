@@ -1242,6 +1242,32 @@ class TorrentEngine:
             except Exception:
                 return False
 
+    def piece_range_diag(self, task_id: str, index: int, offset: int, length: int) -> str:
+        with self._lock:
+            task = self.store.get_optional(task_id)
+            rt = self._runtimes.get(task_id)
+            if task is None or rt is None or index >= len(task.files):
+                return "diag:no-task"
+            handle = rt.handle
+            if not handle.is_valid():
+                return "diag:no-handle"
+            ti = handle.torrent_file()
+            if ti is None:
+                return "diag:no-ti"
+            piece_len = int(ti.piece_length())
+            base = int(ti.files().file_offset(index))
+            first = (base + offset) // piece_len
+            last = (base + offset + max(1, length) - 1) // piece_len
+            missing = [p for p in range(first, last + 1) if not handle.have_piece(p)]
+            prios = sorted({int(handle.piece_priority(p)) for p in range(first, last + 1)})
+            flags = handle.flags()
+            seq = bool(flags & lt.torrent_flags.sequential_download)
+            st = handle.status()
+            return (f"diag:pl={piece_len//1024}K first={first} last={last} "
+                    f"missing={len(missing)}/{last-first+1} missing_idx={missing[:6]} "
+                    f"prios={prios} seq={int(seq)} peers={st.num_peers} "
+                    f"rate={st.download_rate//1024}KB/s prog={st.progress:.2f}")
+
     async def wait_for_file_bytes(self, task_id: str, index: int, offset: int, length: int,
                                   timeout: float | None = None) -> None:
         """异步等待指定字节范围就绪；不阻塞事件循环。"""
