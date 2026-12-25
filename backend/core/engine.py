@@ -1583,6 +1583,21 @@ class TorrentEngine:
             except Exception as exc:
                 self.logger.warning("任务 %s 初始化文件优先级 %s 失败：%s", task.id, i, exc)
 
+        # 元数据一到就先给「最大的那个可播放视频」预置头部+尾部优先级，
+        # 这样用户点播放时片头和索引区往往已经在本地，起播几乎不用等。
+        try:
+            best_index = -1
+            best_size = -1
+            for i, item in enumerate(files):
+                if item.get("playable") and item.get("kind") == "video":
+                    size_i = int(item.get("size", 0))
+                    if int(item.get("priority", 0)) > 0 and size_i > best_size:
+                        best_index, best_size = i, size_i
+            if best_index >= 0:
+                self._boost_pieces_locked(task, rt, best_index, 0)
+        except Exception as exc:
+            self.logger.debug("任务 %s 预置起播优先级失败：%s", task.id, exc)
+
         # 导出带 trackers 的完整 .torrent，重启后可直接恢复，无需重新等元数据
         try:
             ct = lt.create_torrent(ti)

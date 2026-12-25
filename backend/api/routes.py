@@ -501,8 +501,6 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
 
     path = store.resolve_file_path(task_id, index)
     ext = _ext_of(file["path"])
-    if not path.is_file():
-        return None, "文件尚未写入磁盘，正在等待下载开始…"
 
     # 关键：不等整段 4MB 全部到齐再探测。真实 swarm 里总有几片卡在慢节点上，
     # 硬等会把起播拖到 40 秒。这里每轮先拿一小段数据，然后立刻试探测；
@@ -511,6 +509,11 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
     complete = engine.is_file_complete(task_id, index)
     while True:
         remaining = deadline - loop.time()
+        if not path.is_file():
+            if remaining <= 0.3:
+                return None, "文件尚未写入磁盘，正在等待下载开始…"
+            await asyncio.sleep(0.4)
+            continue
         try:
             probe = await asyncio.to_thread(transcode.probe, path)
         except MediaProbeError as exc:
