@@ -488,7 +488,7 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
     engine.prepare_playback(task_id, index, byte_offset=byte_offset)
     # 探测只需要容器头部 + 尾部索引：真正播放/转码所需的后续字节由 stream 与 segment 路由分别等待。
     required = min(engine.prefix_bytes_required(task_id, index), 4 * 1024 * 1024)
-    head_probe = min(required, 512 * 1024)
+    head_probe = min(required, 1024 * 1024)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(1.0, wait_seconds)
     size = int(file.get("size") or 0)
