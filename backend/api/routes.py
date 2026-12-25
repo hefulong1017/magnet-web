@@ -492,15 +492,33 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(1.0, wait_seconds)
     size = int(file.get("size") or 0)
+    tail = engine.tail_bytes_required(task_id, index)
+    wait_plan = [(0, required)]
+    # 索引区（MP4 moov / MKV Cues / AVI idx1）通常在文件尾部，必须先拿到才能探测与起播
+    if tail > 0 and size > required:
+        wait_plan.append((max(0, size - tail), tail))
+
     try:
-        await engine.wait_for_file_bytes(task_id, index, 0, max(1, required), timeout=wait_seconds)
-        # 索引区（MP4 moov / MKV Cues / AVI idx1）通常在文件尾部，必须先拿到才能探测与起播
-        tail = engine.tail_bytes_required(task_id, index)
-        if tail > 0 and size > required:
-            remaining = max(1.0, deadline - loop.time())
-            await engine.wait_for_file_bytes(
-                task_id, index, max(0, size - tail), tail, timeout=remaining
-            )
+        for offset, length in wait_plan:
+            # deadline 会在设置时被“消耗”一次：节点还没连上时第一轮很容易空转，
+            # 因此每 4 秒重新 prepare_playback 一次，把紧急分片重新置顶。
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0.2:
+                    raise AppError(
+                        "BUFFER_TIMEOUT",
+                        "还没有下载到足够的数据。请确认任务正在下载、磁盘空间充足，并且已经连接到节点。",
+                        425,
+                    )
+                try:
+                    await engine.wait_for_file_bytes(
+                        task_id, index, offset, max(1, length), timeout=min(4.0, remaining)
+                    )
+                    break
+                except AppError as exc:
+                    if exc.code != "BUFFER_TIMEOUT":
+                        raise
+                    engine.prepare_playback(task_id, index, byte_offset=byte_offset)
     except AppError as exc:
         if exc.code in {"FILE_NOT_DOWNLOADING", "BUFFER_TIMEOUT"}:
             return None, exc.message
