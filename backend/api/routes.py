@@ -486,61 +486,69 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
         return cached, ""
 
     engine.prepare_playback(task_id, index, byte_offset=byte_offset)
-    # 探测只需要容器头部 + 尾部索引：头部 4MB 足够读 mk1/mdat 头，无需等 10MB，
-    # 真正播放/转码所需的后续字节由 stream 与 segment 路由分别等待。
+    # 探测只需要容器头部 + 尾部索引：真正播放/转码所需的后续字节由 stream 与 segment 路由分别等待。
     required = min(engine.prefix_bytes_required(task_id, index), 4 * 1024 * 1024)
+    head_probe = min(required, 1024 * 1024)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(1.0, wait_seconds)
     size = int(file.get("size") or 0)
     tail = engine.tail_bytes_required(task_id, index)
-    wait_plan = [(0, required)]
+    seq_waits: list[tuple[int, int, str]] = [(0, head_probe, "头部")]
     # 索引区（MP4 moov / MKV Cues / AVI idx1）通常在文件尾部，必须先拿到才能探测与起播
     if tail > 0 and size > required:
-        wait_plan.append((max(0, size - tail), tail))
-
-    try:
-        for offset, length in wait_plan:
-            # deadline 会在设置时被“消耗”一次：节点还没连上时第一轮很容易空转，
-            # 因此每 4 秒重新 prepare_playback 一次，把紧急分片重新置顶。
-            phase = "头部" if offset == 0 else "文件尾部索引"
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0.2:
-                    raise AppError(
-                        "BUFFER_TIMEOUT",
-                        f"正在优先下载{phase}，还没有下载到足够的数据。"
-                        "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。"
-                        f" [{engine.piece_range_diag(task_id, index, offset, length)}]",
-                        425,
-                    )
-                try:
-                    await engine.wait_for_file_bytes(
-                        task_id, index, offset, max(1, length), timeout=min(4.0, remaining)
-                    )
-                    break
-                except AppError as exc:
-                    if exc.code != "BUFFER_TIMEOUT":
-                        raise
-                    engine.prepare_playback(task_id, index, byte_offset=byte_offset)
-    except AppError as exc:
-        if exc.code in {"FILE_NOT_DOWNLOADING", "BUFFER_TIMEOUT"}:
-            return None, exc.message
-        raise
+        seq_waits.append((max(0, size - tail), tail, "文件尾部索引"))
+    seq_waits.append((0, required, "头部"))
 
     path = store.resolve_file_path(task_id, index)
+    ext = _ext_of(file["path"])
     if not path.is_file():
         return None, "文件尚未写入磁盘，正在等待下载开始…"
-    ext = _ext_of(file["path"])
-    try:
-        probe = await asyncio.to_thread(transcode.probe, path)
-    except MediaProbeError as exc:
-        if not engine.is_file_complete(task_id, index):
-            return None, "正在等待文件索引与片头数据（部分 MP4/MKV 的索引在文件尾部，已优先下载，请稍候）。"
-        logger.warning("probe failed task=%s index=%s err=%s", task_id, index, exc)
-        raise AppError("PROBE_FAILED", "媒体探测失败：文件可能损坏、尚未下载完整，或不是有效的音视频文件。", 422) from exc
-    mode = transcode.decide_mode(probe, ext)
-    entry = engine.cache_probe(task_id, index, probe, mode, ext)
-    return entry, ""
+
+    # 关键：不等整段 4MB 全部到齐再探测。真实 swarm 里总有几片卡在慢节点上，
+    # 硬等会把起播拖到 40 秒。这里每轮先拿一小段数据，然后立刻试探测；
+    # ffprobe 能读到 moov / Cues 就说明可以起播了。
+    last_reason = ""
+    complete = engine.is_file_complete(task_id, index)
+    while True:
+        remaining = deadline - loop.time()
+        try:
+            probe = await asyncio.to_thread(transcode.probe, path)
+        except MediaProbeError as exc:
+            probe = None
+            if complete:
+                logger.warning("probe failed task=%s index=%s err=%s", task_id, index, exc)
+                raise AppError(
+                    "PROBE_FAILED",
+                    "媒体探测失败：文件可能损坏、尚未下载完整，或不是有效的音视频文件。",
+                    422,
+                ) from exc
+        if probe is not None:
+            mode = transcode.decide_mode(probe, ext)
+            return engine.cache_probe(task_id, index, probe, mode, ext), ""
+        if remaining <= 0.3:
+            offset, length, phase = seq_waits[-1]
+            diag = engine.piece_range_diag(task_id, index, offset, length)
+            return None, (
+                f"正在优先下载{phase}与文件索引，还没有下载到足够的数据。"
+                "请确认任务正在下载、磁盘空间充足，并且已经连接到节点。" + (last_reason or f" [{diag}]")
+            )
+        waited = False
+        for offset, length, phase in seq_waits:
+            try:
+                await engine.wait_for_file_bytes(
+                    task_id, index, offset, max(1, length), timeout=min(2.5, max(0.4, remaining))
+                )
+                waited = True
+                break
+            except AppError as exc:
+                if exc.code != "BUFFER_TIMEOUT":
+                    raise
+                last_reason = (
+                    f"（{phase}仍缺数据：{engine.piece_range_diag(task_id, index, offset, length)}）"
+                )
+        if not waited:
+            engine.prepare_playback(task_id, index, byte_offset=byte_offset)
+            await asyncio.sleep(0.2)
 
 
 @router.get("/torrents/{task_id}/files/{index}/playback")
