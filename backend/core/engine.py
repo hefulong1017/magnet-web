@@ -1077,7 +1077,7 @@ class TorrentEngine:
             piece = first_piece + n
             try:
                 handle.set_piece_deadline(
-                    piece, 500 + n * 200, lt.deadline_flags_t.alert_when_available
+                    piece, 100 + n * 100, lt.deadline_flags_t.alert_when_available
                 )
             except Exception:
                 break
@@ -1088,7 +1088,7 @@ class TorrentEngine:
                     piece = tail_first + n
                     try:
                         handle.set_piece_deadline(
-                            piece, 200 + n * 100, lt.deadline_flags_t.alert_when_available
+                            piece, 300 + n * 100, lt.deadline_flags_t.alert_when_available
                         )
                     except Exception:
                         break
