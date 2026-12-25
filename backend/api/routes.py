@@ -486,7 +486,9 @@ async def _ensure_media_entry(request: Request, task_id: str, index: int, wait_s
         return cached, ""
 
     engine.prepare_playback(task_id, index, byte_offset=byte_offset)
-    required = engine.prefix_bytes_required(task_id, index)
+    # 探测只需要容器头部 + 尾部索引：头部 4MB 足够读 mk1/mdat 头，无需等 10MB，
+    # 真正播放/转码所需的后续字节由 stream 与 segment 路由分别等待。
+    required = min(engine.prefix_bytes_required(task_id, index), 4 * 1024 * 1024)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(1.0, wait_seconds)
     size = int(file.get("size") or 0)
@@ -529,7 +531,7 @@ async def playback_info(request: Request, task_id: str, index: int):
         raise AppError("NOT_PLAYABLE", "该文件不是可播放的音视频格式，请直接下载。", 400)
     engine.prepare_playback(task_id, index, byte_offset=0)
     entry, reason = await _ensure_media_entry(
-        request, task_id, index, wait_seconds=float(min(8, settings.stream_wait_sec))
+        request, task_id, index, wait_seconds=float(min(12, settings.stream_wait_sec))
     )
     if entry is None:
         summary = engine.get_summary(task_id)

@@ -1028,8 +1028,24 @@ class TorrentEngine:
         if size <= 0 or piece_len <= 0:
             return
         base = int(ti.files().file_offset(index))
+        # 先判断尾部索引区（moov / Cues / idx1）是否已到手：缺失时先不开启顺序下载，
+        # 否则 libtorrent 会严格按顺序推进，尾部 deadline 分片的优先级被压制，
+        # 导致 mp4 迟迟拿不到 moov、只能等整部下载完才起播。
+        tail_first = tail_last = None
+        tail_missing = False
         try:
-            handle.set_flags(lt.torrent_flags.sequential_download)
+            tail_bytes = int(min(size, TAIL_INDEX_BYTES))
+            if tail_bytes > 0:
+                tail_first = (base + max(0, size - tail_bytes)) // piece_len
+                tail_last = (base + size - 1) // piece_len
+                tail_missing = any(not handle.have_piece(p) for p in range(tail_first, tail_last + 1))
+        except Exception:
+            tail_missing = False
+        try:
+            if tail_missing:
+                handle.unset_flags(lt.torrent_flags.sequential_download)
+            else:
+                handle.set_flags(lt.torrent_flags.sequential_download)
         except Exception:
             pass
         target_bytes = int(min(size, max(5 * MB, int(size * 0.03)), 10 * MB))
@@ -1048,17 +1064,14 @@ class TorrentEngine:
         # 文件尾部同样置顶下载：MP4 的 moov、MKV 的 Cues、AVI 的索引通常在文件末尾，
         # 没有它们 ffprobe / ffmpeg -ss 无法定位，会一直等到整部下载完才能起播。
         try:
-            tail_bytes = int(min(size, TAIL_INDEX_BYTES))
-            if tail_bytes > 0 and base + size > 0:
-                tail_first = (base + max(0, size - tail_bytes)) // piece_len
-                tail_last = (base + size - 1) // piece_len
-                tail_deadline = 80 + (piece_count + 2) * 40
+            if tail_first is not None and tail_last is not None:
+                tail_deadline = 20 if tail_missing else 80 + (piece_count + 2) * 40
                 count_tail = min(256, tail_last - tail_first + 1)
                 for n in range(count_tail):
                     piece = tail_first + n
                     try:
                         handle.set_piece_deadline(
-                            piece, tail_deadline + n * 40, lt.deadline_flags_t.alert_when_available
+                            piece, tail_deadline + n * 20, lt.deadline_flags_t.alert_when_available
                         )
                     except Exception:
                         break
